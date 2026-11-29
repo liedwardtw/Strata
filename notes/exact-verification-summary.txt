@@ -1,0 +1,88 @@
+IK2_BATCH_EXACT FIX — VERIFICATION SUMMARY
+==========================================
+
+Repo: C:\Users\liedw\Documents\deepseek-harness\XTX\repos\strata-ik2
+HEAD: 07c727b7 (detached). No commit, no push.
+GPU: RX 7900 XTX gfx1100 / Windows HIP. Only one model-loading process at a time.
+
+ROOT CAUSE (two independent layers)
+-----------------------------------
+1. Original batched decode (IK2_BATCH_ATTN=1, old true-batched path) runs the
+   general T=2..8 numeric path, not the proven byte-exact T=1 resident path:
+   - engine/src/ik2/ik2_engine.cu:2207-2290 dense Q8/INT4 GEMM vs T=1 rotated-int4 matvec
+   - engine/src/ik2/ik2_engine.cu:2224/2231/2252 f16 sink GEMM vs fused f32 sink dot
+   - engine/src/ik2/ik2_kernels.cu:7340-7422 rows attention P=128 vs at_gqa
+   - engine/src/ik2/ik2_engine.cu:3026-3032 row argmax vs argmax_sum
+   Static unit tests confirmed prep/KV/conv/attention rows kernels are numerically
+   equivalent when fed identical inputs; the divergence comes from the different
+   stage mix, producing near-tie logit flips (e.g. 196980 -> 196991 at idx8).
+
+2. A second, newly found blocker when routing batched slots back through the
+   T=1 resident path: the resident CUDA graph captures raw per-visit pointers
+   (FastGraph g_fgraph at engine/src/ik2/ik2_engine.cu:3072-3077, capture at
+   :3493-3527). load_batch_slot() changes those pointer values for every slot
+   (engine/src/ik2/ik2_engine.cu:1663-1672), so graph replay reads the FIRST
+   captured slot's KV/conv state. Evidence: with IK2_GRAPH=1 and the naive
+   serial fallback, all slots collapsed to garbage; with IK2_GRAPH=0 the
+   serial fallback matched solo exactly. The fix temporarily forces direct
+   launches for the exact path, restoring g_graph afterwards.
+
+FIX (only engine/src/ik2/ik2_engine.cu changed by this task)
+-----------------------------------------------------------
+- :519-521  new global `bool g_batch_exact = true;` (default ON).
+- :4475-4490 in forward_batch(): early return through the existing serial()
+  lambda (load_batch_slot + T=1 forward/fast_token), with g_graph temporarily
+  false to avoid stale graph pointers; g_graph restored after serial().
+- :5021-5022 env parse:
+  `g_batch_exact = !getenv("IK2_BATCH_EXACT") || std::atoi(getenv("IK2_BATCH_EXACT")) != 0;`
+  IK2_BATCH_EXACT=0 restores the original true-batched kernels exactly.
+- Previous subagent's uncommitted default-OFF features were left intact.
+- No other source files changed by this task. No commit/push.
+
+BUILD / UNIT TEST
+-----------------
+- `D:\Inkling-data\build-ik2-env.ps1 -Target strata-ik2` -> BUILD_EXIT=0
+  (notes/exact-build-engine2.log).
+- `D:\Inkling-data\build-ik2-env.ps1 -Target ik2_kernels_test` -> BUILD_EXIT=0
+  (notes/exact-build-test2.log).
+- `build-hip-win\ik2_kernels_test.exe` -> all passed, TEST=0
+  (notes/exact-test-run2.log).
+
+END-TO-END Gen64 VERIFICATION (Graph=1, Exact=1)
+------------------------------------------------
+Harness: D:\Inkling-data\batch-exact-verify.ps1 (own copy), logs in
+D:\Inkling-data\deploy\exact-*.tokens.txt. All runs sequential.
+Baseline also included P4 serial (IK2_PARALLEL=4, IK2_BATCH_ATTN=0) via
+D:\Inkling-data\batch-exact-verify-serial.ps1, tag exact-serial4-g64; its four
+64-token streams are identical to the four solo streams.
+
+Solo prompt 0 / batched slot 0 (64 tokens):
+220,17,13,15,13,15,13,15,68014,220,150644,220,17,13,15,13,15,13,15,68014,149862,150644,220,122986,220,130041,150406,13,198,149862,150644,220,122986,220,130041,163610,13,198,149862,150644,220,122986,220,130041,220,146608,158279,13,198,149862,150644,220,122986,220,130041,220,146608,158279,13,198,149862,150644,220,122986
+
+Solo prompt 1 / batched slot 1 (64 tokens):
+15,12,2641,13,16,1,198,149862,196980,31,70017,14,36542,1,25,196980,61,68073,13,17,13,15,1,11,198,149862,196980,31,70017,14,36542,12,4098,1,25,196980,61,68073,13,17,13,15,1,11,198,149862,196980,31,70017,14,36542,12,77490,12,4098,1,25,196980,61,20,13,18,13,18
+
+Solo prompt 2 / batched slot 2 (64 tokens):
+220,16,13,220,17,13,220,18,13,220,19,13,220,20,13,220,21,13,220,22,13,220,23,13,220,24,13,220,68026,13,220,68052,13,220,68040,13,220,68079,13,220,68084,13,220,68063,13,220,68080,13,220,68107,13,220,68073,13,220,68028,13,220,68020,13,220,68251,13,220
+
+Solo prompt 3 / batched slot 3 (64 tokens):
+198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11,198,11
+
+Automated comparison:
+SLOT_0 MATCH_SOLO=True DIFF=0
+SLOT_1 MATCH_SOLO=True DIFF=0
+SLOT_2 MATCH_SOLO=True DIFF=0
+SLOT_3 MATCH_SOLO=True DIFF=0
+Triple comparison (exact batched vs solo vs P4 serial), all 64 tokens:
+SLOT_0 exact_vs_solo=True exact_vs_p4serial=True solo_vs_p4serial=True
+SLOT_1 exact_vs_solo=True exact_vs_p4serial=True solo_vs_p4serial=True
+SLOT_2 exact_vs_solo=True exact_vs_p4serial=True solo_vs_p4serial=True
+SLOT_3 exact_vs_solo=True exact_vs_p4serial=True solo_vs_p4serial=True
+
+ESCAPE HATCH CHECK (Exact=0, Graph=1, Gen64):
+SLOT_0 OLD_MATCH=False OLD_DIFF=34
+SLOT_1 OLD_MATCH=False OLD_DIFF=6  (idx8 still 196991 vs 196980)
+SLOT_2 OLD_MATCH=False OLD_DIFF=51
+SLOT_3 OLD_MATCH=True  OLD_DIFF=0
+=> IK2_BATCH_EXACT=0 still reproduces the old divergent path; default 1 is
+   byte-identical to solo/P4-serial for all 4 slots x 64 tokens.

@@ -1,0 +1,195 @@
+﻿diff --git a/engine/src/ik2/ik2_engine.cu b/engine/src/ik2/ik2_engine.cu
+index 348f4eba..7fe905a4 100644
+--- a/engine/src/ik2/ik2_engine.cu
++++ b/engine/src/ik2/ik2_engine.cu
+@@ -251,6 +251,9 @@ struct Mat {
+     // IK2_INT4_MSG: mat_rows' row slice carries ft0-shifted sidecar pointers. The repack is 16-row-block local, so
+     // the slice reads the same bytes a standalone conversion of its rows would. mv1/mv1c skip it (T=1 stays Q8).
+     bool i4_row_slice = false;
++    // IK2_BATCH_DENSE_MV_MATS: which dense projection this is (1=wqkvrg, 2=wqrg/wq, 3=wk/wv, 4=wo, 5=wr/wgate).
++    // Lets the A/B bisect gate individual mats; 0 (default) = excluded from the batched INT4 matvec.
++    int batch_mv_cat = 0;
+ };
+ 
+ struct Layer {
+@@ -520,6 +523,28 @@ bool g_batch_moe_compact = false; // IK2_BATCH_MOE_COMPACT=1 (default OFF): laun
+                                   // experts with routed rows (grid.z <= S instead of E), preserving pack8/gemm8 math.
+ bool g_serve_dspec = false;  // IK2_SERVE_DSPEC=1: --serve greedy (temp<=0) uses DSpark spec when a drafter is
+                              // loaded and ctx has room; temp>0/short ctx fall back to byte-identical AR. Default OFF.
++bool g_batch_dense_mv = false;  // IK2_BATCH_DENSE_MV=1: W.batch T>1 dense projections take the row-aware INT4
++                                // matvec (i4Wp VRAM sidecar read once per weight row for all T rows) instead of the
++                                // Q8->f16 decode + M=4 cublas GEMM. Default OFF -> binary byte-identical.
++int g_batch_dense_mv_mask = 0x3F;  // IK2_BATCH_DENSE_MV_MATS: bitmask of Mat::batch_mv_cat to enable (bisect aid).
++bool g_batch_solo_fast = false;  // IK2_BATCH_SOLO_FAST=1: when exactly one slot is decoding (no prefill pending),
++                                 // run the existing solo fast_token/forward T=1 path for it instead of the batch
++                                 // scheduler's general forward. Recovers ~107 t/s/slot for the 1-active case.
++                                 // Default OFF -> batch path byte-identical.
++inline bool batch_dense_mv_on(int T) {
++    return g_batch_dense_mv && g_batch_active && T > 1 && T <= 8;
++}
++inline bool batch_dense_mv_mat_ok(const Mat& m) {
++    return m.batch_mv_cat >= 1 && m.batch_mv_cat <= 5 && ((g_batch_dense_mv_mask >> m.batch_mv_cat) & 1);
++}
++bool g_batch_rotmv = false;   // IK2_BATCH_ROTMV=1 (default OFF): batched T=2..8 dense projections run k::int4_dense_rot_rows,
++                              // the multi-row generalization of the T=1 int4_dense_rot path (rotate+quantize+sdot+reduction
++                              // verbatim per row, one weight-row read shared by all T rows). Unlike IK2_BATCH_DENSE_MV it
++                              // does NOT go through int4_rot_q8x/int4_matvec (a different activation quantizer), so it stays
++                              // bit-exact with the solo T=1 path. Default OFF -> byte-identical.
++inline bool batch_rotmv_on(int T) {
++    return g_batch_rotmv && g_batch_active && T > 1 && T <= 8;
++}
+ bool g_moe_group_exp = false; // IK2_MOE_GROUP_EXPERT=1: verify-fast MoE grouped BY EXPERT -- each expert's
+                               // weights read once for all its slots (bit-exact vs k_mv_grouped). Needs
+                               // IK2_VERIFY_FAST=1. Default OFF.
+@@ -943,10 +968,30 @@ void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y
+     // mv1/mv1c and the DENSE_MULTI gate skip it, so T=1 decode and the prompt path (chunks of 16) keep their
+     // existing route even when IK2_INT4_HEAD=1.
+     const bool i4_multi = m.i4_head_only ? g_int4_head : (m.i4_row_slice ? g_int4_msg : g_int4_dense_multi);
++    // IK2_BATCH_DENSE_MV: W.batch T>1 dense projections (wqkvrg/wqrg/wk/wv/wo) use the SAME row-aware INT4
++    // matvec the T=1 resident path uses, so one weight row is read from VRAM for all T rows. Head and msg row
++    // slices keep their existing route (the sidecar is whole-matrix / head-only); a mat without an i4Wp sidecar
++    // falls through to the existing Q8->f16 GEMM path unchanged.
++    const bool batch_mv = batch_dense_mv_on(T) && g_int4_dense && !m.i4_head_only && !m.i4_row_slice &&
++                          batch_dense_mv_mat_ok(m) && m.i4Wp && m.i4Wh && m.i4WS;
++    // IK2_BATCH_ROTMV: the batched T=2..8 dense projections take k::int4_dense_rot_rows, the exact multi-row
++    // generalization of the T=1 int4_dense_rot path (same rotate_block/quant_rot8/sdot4/swap_rows reduction
++    // order per row, weight row read once for all T rows). No convs here: the batch path applies conv_rec_w /
++    // conv4_w AFTER matmul, exactly as the T=1 path does for these matrices, so the raw product is what
++    // matmul must return (nconv=0). Head and msg row slices keep their route; a mat without an i4Wp sidecar
++    // falls through unchanged.
++    const bool batch_rotmv = batch_rotmv_on(T) && g_int4_dense && !m.i4_head_only && !m.i4_row_slice &&
++                             m.i4Wp && m.i4Wh && m.i4WS && x32 &&
++                             m.K % 256 == 0 && m.N % 16 == 0 && ldy == m.N;
++    if (batch_rotmv) {
++        k::int4_dense_rot_rows(m.i4Wp, m.i4Wh, m.i4WS, m.N, m.K, x32, T, Y, ldy,
++                               1.f / (1 << k::kInt4Sh8), g_s);
++        return;
++    }
+     // IK2_INT4_DENSE_MV: verify projections over the decode-style dp4a matvec instead of the prefill WMMA GEMM.
+     // The GEMM tiles the token dim to 256, so T=8 leaves 7 of 8 waves idle; the matvec reads each weight row once
+     // and reuses it across the T tokens (NC). rot+quant once, then one launch per matrix (slices keep ldy).
+-    if (i4_multi && g_int4_dense_mv && m.i4Wp && m.i4Wh && m.i4WS && x32 && T > 1 && T <= 8 &&
++    if ((i4_multi || batch_mv) && g_int4_dense_mv && m.i4Wp && m.i4Wh && m.i4WS && x32 && T > 1 && T <= 8 &&
+         m.K % 256 == 0 && m.N % 16 == 0 && (m.i4_row_slice ? ldy >= m.N : ldy == m.N) &&
+         try_int4_dense_mv(m, x32, T, Y, ldy))
+         return;
+@@ -1818,7 +1863,8 @@ bool try_int4_dense_multi(const Mat& m, const float* x32, int T, float* Y, int l
+ bool try_int4_dense_mv(const Mat& m, const float* x32, int T, float* Y, int ldy) {
+     if (g_cur < 0 || g_cur >= (int) g_dev.size()) return false;
+     Work& W = dev_work(g_cur);
+-    if (!W.i4_mv_xq || !W.i4_mv_xd || m.K > W.i4_pf_Kmax || T > (g_verify_fast ? 8 : 1)) return false;
++    if (!W.i4_mv_xq || !W.i4_mv_xd || m.K > W.i4_pf_Kmax ||
++        T > ((g_verify_fast || batch_dense_mv_on(T)) ? 8 : 1)) return false;
+     // IK2_INT4_ROT_DEDUP: the rotation is a pure function of (x32, T, K), so within ONE run_layer_attn call an
+     // input already rotated into its own slot needs no second rotation (the msg branch projects in_q twice).
+     // The epoch matches only the current call and the flag is only set inside it, so codes from a previous
+@@ -2068,7 +2114,8 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
+     const size_t TC = (size_t) T * C;
+     auto blk = [&](int i) { return W.blocks + ((size_t) i * W.blk_ld + blk_off) * C; };
+ 
+-    const bool need_x32 = g_dense_q8 && (T == 1 || g_int4_dense_multi || g_int4_msg || g_int4_prefill);
++    const bool need_x32 = g_dense_q8 && (T == 1 || g_int4_dense_multi || g_int4_msg || g_int4_prefill ||
++                                         batch_dense_mv_on(T) || batch_rotmv_on(T));
+     const bool apr = g_prof && T > 1;   // profile prefill attention sub-phases (sync per phase)
+     const double ap0 = apr ? now() : 0;
+     const uint16_t* xk16 = W.x16;
+@@ -2540,7 +2587,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
+         if (apr) { cudaStreamSynchronize(g_s); g_pf.a_out += now() - ap1; }
+     }
+     if (vp_attn_idx >= 0) cudaEventRecord(vpF[vp_attn_idx], g_s);
+-    k::gate_mul_f16(W.o, gate_p, (size_t) T * HD, W.x16, g_dense_q8 && (T == 1 || g_int4_dense_multi || g_int4_msg || g_int4_prefill), g_s);
++    k::gate_mul_f16(W.o, gate_p, (size_t) T * HD, W.x16, g_dense_q8 && (T == 1 || g_int4_dense_multi || g_int4_msg || g_int4_prefill || batch_dense_mv_on(T) || batch_rotmv_on(T)), g_s);
+     matmul(Ly.wo, W.o, W.x16, T, W.tmp, C);
+     conv_rec_w(Ly, W, 2, W.tmp, T, C);
+     if (l % c.block == 0) {
+@@ -4957,6 +5004,10 @@ int run(int argc, char** argv) {
+     g_batch_moe_device = getenv("IK2_BATCH_MOE_DEVICE") && std::atoi(getenv("IK2_BATCH_MOE_DEVICE")) != 0;
+     g_batch_moe_compact = getenv("IK2_BATCH_MOE_COMPACT") && std::atoi(getenv("IK2_BATCH_MOE_COMPACT")) != 0;
+     g_serve_dspec = getenv("IK2_SERVE_DSPEC") && std::atoi(getenv("IK2_SERVE_DSPEC")) != 0;
++    g_batch_dense_mv = getenv("IK2_BATCH_DENSE_MV") && std::atoi(getenv("IK2_BATCH_DENSE_MV")) != 0;
++    if (getenv("IK2_BATCH_DENSE_MV_MATS")) g_batch_dense_mv_mask = std::atoi(getenv("IK2_BATCH_DENSE_MV_MATS"));
++    g_batch_rotmv = getenv("IK2_BATCH_ROTMV") && std::atoi(getenv("IK2_BATCH_ROTMV")) != 0;
++    g_batch_solo_fast = getenv("IK2_BATCH_SOLO_FAST") && std::atoi(getenv("IK2_BATCH_SOLO_FAST")) != 0;
+     if (const char* pp = getenv("IK2_PARALLEL")) { int v = std::atoi(pp); if (v >= 1 && v <= 8) g_parallel = v; }
+     g_moe_group_exp = getenv("IK2_MOE_GROUP_EXPERT") && std::atoi(getenv("IK2_MOE_GROUP_EXPERT")) != 0;
+     if (getenv("IK2_INT4_DENSE")) g_int4_dense = std::atoi(getenv("IK2_INT4_DENSE"));
+@@ -5362,6 +5413,10 @@ int run(int argc, char** argv) {
+             }
+         }
+         Ly.wo = load_mat(S, b + "attn_output.weight", (int) C, (int) HD);
++        // IK2_BATCH_DENSE_MV_MATS: tag each dense projection for per-mat A/B gating (unset/null mats are inert).
++        Ly.wqkvrg.batch_mv_cat = 1; Ly.wqrg.batch_mv_cat = 2; Ly.wq.batch_mv_cat = 2;
++        Ly.wk.batch_mv_cat = 3; Ly.wv.batch_mv_cat = 3; Ly.wk_dyn.batch_mv_cat = 3; Ly.wv_dyn.batch_mv_cat = 3;
++        Ly.wo.batch_mv_cat = 4; Ly.wr.batch_mv_cat = 5; Ly.wgate.batch_mv_cat = 5;
+         Ly.router16 = load_f16(S, b + "ffn_gate_inp.weight", (size_t) c.E * C);
+         Ly.probs_b = load_f32(S, b + "exp_probs_b.bias", c.E);
+         Ly.ffn_norm = load_f32(S, b + "ffn_norm.weight", C);
+@@ -6046,8 +6101,9 @@ int run(int argc, char** argv) {
+     if (g_int4_experts) {
+         const int Kpad_f = ((c.F + 255) / 256) * 256;
+         W.i4_Kpad_f = Kpad_f;
+-        // verify-fast rotates S=T*K slot rows into i4_xq/i4_xd; without it these hold the T=1 token only (unchanged).
+-        const int i4_act_rows = g_verify_fast ? (int) std::max<size_t>(Tm, 8) : 1;
++        // verify-fast rotates S=T*K slot rows into i4_xq/i4_xd; batched dense MV rotates T rows per projection.
++        // Without either these hold the T=1 token only (unchanged).
++        const int i4_act_rows = (g_verify_fast || g_batch_dense_mv) ? (int) std::max<size_t>(Tm, 8) : 1;
+         W.i4_xq = dalloc<int8_t>((size_t) i4_act_rows * C); W.i4_xd = dalloc<float2>((size_t) i4_act_rows * (C / 32 + 2));
+         W.i4_hf = dalloc<float>(S8 * Kpad_f); W.i4_hq = dalloc<int8_t>(S8 * Kpad_f); W.i4_hd = dalloc<float2>(S8 * (Kpad_f / 32 + 2));
+         W.i4_Wp_s = dalloc<const uint8_t*>(S8); W.i4_Wh_s = dalloc<const uint8_t*>(S8); W.i4_WS_s = dalloc<const float*>(S8);
+@@ -6060,7 +6116,7 @@ int run(int argc, char** argv) {
+         // prefill scratch: one expert's rows at a time, capped at T_buf (rot_pack8 pads rows to 256)
+         const int cap = (int) ((T_buf + 255) / 256 * 256);
+         const size_t Kmax_sz = std::max<size_t>(C, (size_t) Kpad_f);
+-        const int Kmax = (int) ((g_int4_dense_multi || g_int4_prefill) ? std::max<size_t>(Kmax_sz, HD) : Kmax_sz);
++        const int Kmax = (int) ((g_int4_dense_multi || g_int4_prefill || g_batch_dense_mv) ? std::max<size_t>(Kmax_sz, HD) : Kmax_sz);
+         W.i4_pf_cap = cap;
+         W.i4_pf_Kmax = Kmax;
+         W.i4_pf_x = dalloc<float>((size_t) cap * Kmax);
+@@ -6751,6 +6807,47 @@ int run(int argc, char** argv) {
+             if (!any_active()) { busy = false; return; }
+             busy = true;
+             ++batch_steps;
++            // IK2_BATCH_SOLO_FAST: exactly one slot decoding, none prefilling -> the existing solo T=1
++            // fast path (forward -> fast_token resident graph), bit-exact and ~107 t/s/slot. The batched
++            // branch below needs >=2 ready rows, so a lone slot would otherwise take the general forward.
++            if (g_batch_solo_fast) {
++                int solo = -1, n_dec = 0, n_pf_chk = 0;
++                for (int b = 0; b < g_parallel; ++b) {
++                    const Ik2Req& r = reqs[b];
++                    if (!r.active) continue;
++                    if (r.prefill_pos < r.prompt_len) { ++n_pf_chk; continue; }
++                    if (r.next_tok < 0 || r.cancel || r.generated >= r.max_new || r.temp > 0) continue;
++                    ++n_dec; solo = b;
++                }
++                if (solo >= 0 && n_dec == 1 && n_pf_chk == 0) {
++                    Ik2Req& r = reqs[solo];
++                    ensure_loaded(solo);
++                    const int tok = r.next_tok;
++                    std::vector<float> lo;
++                    std::vector<int> ag;
++                    forward(M, &tok, 1, rq_pos(r), false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
++                    const int ntok = ag.empty() ? 0 : ag[0];
++                    r.hist.push_back(tok);
++                    ++r.generated;
++                    r.next_tok = ntok;
++                    r.cand = false;
++                    r.last.clear();
++                    std::printf("BT %d %d\n", solo, ntok);
++                    ++batch_tokens;
++                    if (r.cancel || std::find(r.stops.begin(), r.stops.end(), ntok) != r.stops.end())
++                        finish_req(solo, r.cancel ? "cancel" : "stop");
++                    else if (r.generated >= r.max_new) finish_req(solo, "length");
++                    if (batch_stats && batch_steps % 64 == 0) {
++                        int n_act = 0;
++                        for (const auto& r : reqs) if (r.active) ++n_act;
++                        std::printf("BSTAT active=%d steps=%lld tokens=%lld\n", n_act, batch_steps, batch_tokens);
++                    }
++                    if (!any_active()) busy = false;
++                    batch_dirty = true;
++                    std::fflush(stdout);
++                    return;
++                }
++            }
+             // IK2_BATCH_ATTN: one greedy decode forward for all ready slots.  Sampling slots (and single ready
+             // slots) keep the original serial path, so their RNG/order and output are unchanged.
+             std::vector<char> batched((size_t) g_parallel, 0);
