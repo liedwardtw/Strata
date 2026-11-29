@@ -59,6 +59,9 @@ def start(label, extra):
 
 
 def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        raise SystemExit(0)
     label = sys.argv[1]
     extra = dict(a.split("=", 1) for a in sys.argv[2:])
     quality.URL = "http://127.0.0.1:%d" % PORT

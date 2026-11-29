@@ -53,6 +53,9 @@ def start(label, extra, ctx):
 
 
 def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        raise SystemExit(0)
     label = sys.argv[1]
     rest = sys.argv[2:]
     filler, extra = 3000, {}

@@ -28,6 +28,9 @@ def rval(f, t):
     raise ValueError(f"type {t}")
 
 
+if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+    print("usage: ggufmeta.py MODEL.gguf")
+    raise SystemExit(0)
 path = sys.argv[1]
 with open(path, "rb") as f:
     assert f.read(4) == b"GGUF"

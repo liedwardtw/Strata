@@ -16,7 +16,46 @@ import sys
 import time
 
 CFG_PATH = os.environ.get("IK2_CFG") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "ik2-native-640k.json")
-CFG = json.load(open(CFG_PATH, encoding="utf-8"))
+def load_cfg():
+    """The engine config the launcher writes: IK2_CFG, or a copy beside this script."""
+    try:
+        with open(CFG_PATH, encoding="utf-8") as fh:
+            return json.load(fh)
+    except OSError:
+        raise SystemExit("no engine config at %s - set IK2_CFG (see README.md)" % CFG_PATH)
+
+
+class _LazyCfg(dict):
+    """Loaded on first use, so --help works without a config beside the script."""
+
+    def _load(self):
+        if not dict.__len__(self):
+            dict.update(self, load_cfg())
+        return self
+
+    def __getitem__(self, k):
+        return dict.__getitem__(self._load(), k)
+
+    def get(self, k, d=None):
+        return dict.get(self._load(), k, d)
+
+    def items(self):
+        return dict.items(self._load())
+
+    def keys(self):
+        return dict.keys(self._load())
+
+    def __iter__(self):
+        return dict.__iter__(self._load())
+
+    def __contains__(self, k):
+        return dict.__contains__(self._load(), k)
+
+    def __bool__(self):
+        return bool(self._load())
+
+
+CFG = _LazyCfg()
 DRAFT = r"D:\Inkling-data\hf-native\mtp.safetensors"
 
 

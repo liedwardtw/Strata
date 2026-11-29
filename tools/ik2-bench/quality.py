@@ -141,11 +141,13 @@ def diff(a, b):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        raise SystemExit(__doc__)
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        raise SystemExit(0)
     if sys.argv[1] == "run":
         run(sys.argv[2] if len(sys.argv) > 2 else "current")
     elif sys.argv[1] == "diff":
         diff(sys.argv[2], sys.argv[3])
     else:
-        raise SystemExit(__doc__)
+        print(__doc__)
+        raise SystemExit(2)
