@@ -310,3 +310,28 @@ parallelism inside the loop (four keys in flight with four independent accumulat
 log-sum-exp style) or a tile-ized kernel that stages 32 keys into shared memory as float and gives
 each lane one key, which trades the three reductions for a 128-deep dot per lane. Both change the
 summation order, so both must be opt-in and measured against the fixed-prompt quality set.
+
+### The ILP restructure of the key loop is slower, not faster (2026-11-29)
+
+The obvious fix for a latency-bound key walk is instruction-level parallelism: walk four keys per
+warp iteration with four independent online-softmax accumulators and fold them log-sum-exp style
+before the partials are written. It was implemented as `IK2_ATTN_ILP4=1` (template parameter on
+`attn_split_int_gqa_kernel`, four accumulator sets, one merge) and measured interleaved, two rounds,
+same binary:
+
+| | base | `IK2_ATTN_ILP4=1` |
+|---|---|---|
+| 48,000-token prompt, gen 16 | 80.48 / 79.88 tok/s | 78.93 / 77.52 |
+| 64-token prompt, gen 24 | 115.44 / 109.39 tok/s | 102.74 / 106.38 |
+
+So the loop is not limited by the accumulator chain either. The likely reason is register pressure:
+four sets of three `float4` accumulators plus the three query `float4`s and the rel lanes push the
+kernel over the occupancy it needs, and this grid is already wide (16 splits for a sliding layer, 128
+for a full layer). The change was reverted rather than shipped behind a losing switch.
+
+That leaves two honest options for the decode attention, both larger than a tuning pass: a tile-ized
+kernel that stages 32 keys of K/V into shared memory as float and gives each lane one key (trading
+the three per-key warp reductions for a 128-deep dot per lane), or making the per-phase timers work
+inside the captured graph so the real budget is known before the kernel is rewritten. The second one
+is the cheaper next step: `IK2_PROF_FAST` reads 0.000 for every phase with `IK2_GRAPH=1`, so the only
+budget available today is the graph-off profile, which overstates every small phase.
