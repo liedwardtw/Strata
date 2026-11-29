@@ -875,26 +875,96 @@ sites ~:1475 and ~:2552, the finish backstop just before `if cancel.is_set()`, t
 | `9f74c254` | remove the drafter wiring and the full-attention window |
 | `f1eda445` | the ILP restructure of the key loop loses |
 
+After that table was written: `c9e31c18` (this handover), then the per-phase timer and the
+`IK2_ABLATE` ablation (`pf_fast` capture snapshot, `timed_total`, the `IK2_ABLATE` enum — env-gated
+and default off), then the tooling move to `tools/ik2-bench/`, the upstream report at the repo
+root, `notes/`, and `XTX-7900XTX-LINUX.md`.
+
 Documents: `XTX-7900XTX-SETUP.md` (install/build), `BENCHMARKS.md` (the original numbers),
 `OPTIMIZATIONS.md` (what was tried), `VRAM.md` (the budget), `LIMITS.md` (the long one — every
 negative result and the current ceilings), `QUALITY.md` (the quality set), `DSPARK.md` (the drafter).
 
 ---
 
-## 18. Open questions
+## 18. The current problems, in one list
 
-1. **Does the attention tile kernel actually reach 4 ms?** The design is sound (position-major loads,
-   LDS staging, keep the combine contract) but the ILP experiment shows register pressure bites; the
-   kill criterion is in §14.
-2. **Where does the 11–17 µs per norm launch come from?** It is too big for the kernel's work; it may
-   be a grid shape or a hidden dependency. Measure one launch in isolation before designing the fuse.
+Everything known to be wrong, unfinished or unexplained, with where it lives. "Latent" means the
+default configuration never reaches it but a future change can.
+
+### Defects
+
+| # | Problem | State | Where |
+|---|---|---|---|
+| 1 | `attn_decode_mma_kernel` **hangs** — with `IK2_KV=f16 IK2_ATTN_MMA=1` the engine never prints a `DONE`, at any context (600 s timeout at 131 072, no `DONE` at 8 192) | open; the path is dead code. Do not revive it as-is: no `__syncthreads`, bounded loops, so it is a bad access, and the scratch contract is `n_split*kWaNW*H*(kFaD+2)` floats | `engine/src/ik2/ik2_kernels.cu:1804`, launch `:6762` |
+| 2 | The F32 draft KV cache has **no ring** — only the FP8 path was ringed (`18e15704`); `IK2_DRAFT_CTX_CAP` with the F32 path would walk off the buffer the same way the FP8 path used to | latent (no drafter in the shipped config) | `engine/src/ik2/ik2_draft.cu:688-691` |
+| 3 | The expert cache's `pmin = E` floor is never clamped to the budget — at `IK2_INT4_LAYERS=24` the clean `--cache-gb too small` refusal is gone, so an over-long context allocates past the budget and dies hard instead of refusing | latent; my clamp only covers the int4-budget case | EC sizing in `engine/src/ik2/ik2_engine.cu` (~`:1403`) |
+| 4 | A stray `</think>` sometimes precedes the content of a reply | open, pre-existing, not touched by this work | server marker handling |
+| 5 | The model wraps **string tool arguments in extra quotes** (`{"name":"\"Ada\""}`), so a path-taking tool receives a quoted path and fails; this is why the first DSH subagent could not read a file | open; it is the model's own output habit, not a regression — `terminal/serve/frontend.py` passes the parsed value through unchanged | model behaviour |
+| 6 | The LAN serve has **no API key** | deliberate (a trusted network); revisit if it ever leaves the house | `--host 0.0.0.0` in the launcher |
+
+### Measured ceilings (not defects — the numbers to beat)
+
+- **Prompt read**: 2,954 tok/s at 16 384 tokens, 2,613 at 44 288, 2,483 at 600 000. The
+  environment space is exhausted at both chunk sizes; 4 000 needs a different GEMM stack.
+- **The per-visit floor**: 4.36 ms a visit × 48 visits = 209 ms, 8.5 % of a 7 168-token read;
+  ~540 launches a visit from the per-expert MoE loop. The masked-GEMM attempt removed the
+  launches and lost the long read (2 458 → 6 399 ms), so a fix must keep per-expert row locality.
+- **The chunk cliffs**: chunk > 16 384 collapses at any context; chunk 8 192 collapses at a 640K
+  context (VRAM paging — `loop_gates` 0.545 → 5.755 s while the MoE phases get faster); a
+  context above 131 072 with a 16 K chunk pages.
+- **Decode**: 117.5 tok/s at 64 tokens, 96.4 at 8 192, 81.2 at 48 000, 65.3 at 131 072. At 131 072
+  the token moves 4.09 GB at **267 GB/s = 28 % of the 960 GB/s peak**; attention reaches 14 % of
+  its own roofline. Both are kernel-efficiency problems.
+- **`norms`**: 1.66 ms of a 64-token token for ~0.5 MB, 96 launches at 11-17 µs each. Unexplained
+  and the cheapest-looking remaining win (§13.2).
+- **The conversation park**: 3.75 GB/s (park) and 10.98 GB/s (restore) at 48 422 tokens on
+  Windows; PCIe 4.0 x16 allows 25 GB/s. This is the one place a Linux port is expected to pay
+  (`XTX-7900XTX-LINUX.md`).
+- **A 600 000-token prompt cannot be read** since `IK2_FULL_WINDOW` was removed: 413 GB of KV
+  reads, no `DONE` at 600 s.
+- **The quality gate is 11 prompts, not perplexity.** No logits are exposed through the OpenAI
+  API, so a `--kl` mode in the engine (the upstream `ink_tail_kl.h` design) is the way to make
+  lossy levers measurable on real text.
+- **Noise**: ±12 % run-to-run for a prompt read, ±7 % for decode across processes. Nothing below
+  15 % is resolvable from a single sample.
+
+### Housekeeping
+
+- The upstream investigation `MERGE-REPORT-ik2-upstream.md` is now committed at the repo root
+  (37.5 KB, 295 lines) — it is the long form of §11.
+- `notes/` (the previous session's logs and reports) is committed too, ~5 MB; the two
+  `exact-build-engine*.log` files are 1.3 MB each and are build logs, not measurements.
+- The measurement tools live in `tools/ik2-bench/` with a README, a Linux-shaped example config
+  and the raw ablation data (`data/decode-budget.json`, 80 rows).
+
+### Open questions
+
+1. **Does the attention tile kernel actually reach 4 ms?** The design is sound (position-major
+   loads, LDS staging, keep the combine contract) but the ILP experiment shows register pressure
+   bites; the kill criterion is in §14.
+2. **Where does the 11-17 µs per norm launch come from?** Too big for the kernel's work; measure
+   one launch in isolation before designing the fuse.
 3. **Can the experts beat 62 % of peak?** They are byte-bound on 1.6 GB per token; only prefetch
-   overlap or fewer bytes will help, and both need measurement.
+   overlap or fewer bytes will help.
 4. **Is the per-visit prefill floor really launch-bound?** 540 launches at ~8 µs; the masked-GEMM
-   attempt removed them and lost the long read, so the fix must keep per-expert row locality.
-5. **Would a `--kl` harness change any decision?** It would make the non-bit-exact levers measurable
-   on real text instead of 11 prompts — worth doing before any further lossy change.
-6. **Is the 8 192-chunk collapse at 64 K/131 K the same mechanism as the 640 K paging?** Both look like
-   VRAM pressure, but the 64 K case has plenty of room, so a buffer or kernel limit is still possible.
-7. **Does the LAN serve need an API key?** It currently has none; that is a deliberate convenience for
-   a trusted network and should be revisited if it ever leaves the house.
+   attempt removed them and lost the long read.
+5. **Would a `--kl` harness change any decision?** It would replace 11 prompts with real text.
+6. **Is the 8 192-chunk collapse at 64 K/131 K the same mechanism as the 640 K paging?** Both look
+   like VRAM pressure, but the 64 K case has plenty of room.
+7. **Does the Linux port reach the numbers in `XTX-7900XTX-LINUX.md` §7?** Unmeasured; that table
+   is the acceptance test.
+
+---
+
+## 19. Moving to Linux
+
+`XTX-7900XTX-LINUX.md` answers it with numbers: what is expected to get faster and why (the host
+↔ VRAM copies, the VRAM-budget cliff, the graph replay), what cannot get faster (the kernels),
+the machine it needs (one fast core, ~2.5 GB of RAM for the processes, 24 GB of VRAM), what has
+to be rewritten (only the PowerShell launcher), and an acceptance table to run on the new box.
+
+The short version of the port: the engine needs **no code change** — six `_WIN32` sites, all
+`#ifdef`-guarded — the target is already in `engine/cmake/strata_gpu_engine.cmake:579-594`, and
+`hip_backend.cmake` lists gfx1100 as validated. `python -m serve.server --engine strata --config
+CFG --host 0.0.0.0 --port 8099 --api-monitor` is the whole launch, and `tools/ik2-bench/` has
+every measurement script with its two hard-coded paths replaced by `IK2_CFG` / `IK2_PY`.
