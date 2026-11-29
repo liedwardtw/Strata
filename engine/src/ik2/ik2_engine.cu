@@ -422,6 +422,12 @@ constexpr int kPfMaxMarks = 1100;
 cudaEvent_t evs[kPfMaxMarks];
 int ev_phase[kPfMaxMarks];
 int nmark = 0;
+// IK2_GRAPH=1: cudaEventRecord inside the capture window becomes an event-record NODE of the graph, not a timestamp.
+// The phase of each event is therefore fixed once, at capture (cap_phase/cap_nmark), and a replayed token times the
+// graph's own event nodes with that table (nmark stays 0 on a replay: mark() is not called at all).
+int cap_nmark = 0;
+int cap_phase[kPfMaxMarks];
+long long timed_total = 0;   // cudaEventElapsedTime calls that returned cudaSuccess (evidence the nodes fired)
 double acc[NPH];
 int ntok = 0;
 bool init = false;
@@ -438,10 +444,16 @@ inline void mark(int i, cudaStream_t s) {
 }
 void finish(cudaStream_t s) {   // (after the token's stream sync: every recorded event is complete)
     if (!g_prof_fast) return;
-    for (int k = 0; k + 1 < nmark; ++k) {
+    // A replayed token records no marks: its events are nodes inside the resident graph, so the phase table is the
+    // capture's snapshot.  (IK2_GRAPH=0 records the marks per token, and nmark is then non-zero as before.)
+    const int n = nmark ? nmark : cap_nmark;
+    const int* ph = nmark ? ev_phase : cap_phase;
+    int timed = 0;
+    for (int k = 0; k + 1 < n; ++k) {
         float ms = 0.0f;
-        if (cudaEventElapsedTime(&ms, evs[k], evs[k + 1]) == cudaSuccess) acc[ev_phase[k]] += ms;
+        if (cudaEventElapsedTime(&ms, evs[k], evs[k + 1]) == cudaSuccess) { acc[ph[k]] += ms; ++timed; }
     }
+    timed_total += timed;
     nmark = 0;
     ++ntok;
 }
@@ -449,13 +461,16 @@ void report(FILE* o = stdout) {
     if (!g_prof_fast || !ntok) return;
     double tot = 0.0;
     for (int i = 0; i < NPH; ++i) tot += acc[i];
-    std::fprintf(o, "\nRESIDENT DECODE PROFILE (%d tokens, %.3f ms/token total):\n", ntok, tot / ntok);
+    std::fprintf(o, "\nRESIDENT DECODE PROFILE (%d tokens, %.3f ms/token total, in-graph marks %d, timed %lld):\n", ntok,
+                 tot / ntok, cap_nmark, timed_total);
     for (int i = 0; i < NPH; ++i)
-        std::fprintf(o, "  %-13s %7.3f ms/token  %5.1f%%\n", names[i], acc[i] / ntok, 100.0 * acc[i] / tot);
+        std::fprintf(o, "  %-13s %7.3f ms/token  %5.1f%%\n", names[i], acc[i] / ntok,
+                     tot > 0.0 ? 100.0 * acc[i] / tot : 0.0);
     std::fflush(o);
     // (zeroed so a serve loop reports one request's split at a time; the CLI reports once and exits)
     for (int i = 0; i < NPH; ++i) acc[i] = 0.0;
     ntok = 0;
+    timed_total = 0;
 }
 }  // namespace pf_fast
 bool g_mv = true;   // IK2_MV=0: a few tokens' experts through the FP16 GEMMs too
@@ -3401,6 +3416,26 @@ struct BatchGraph {
 };
 BatchGraph g_bgraph;
 
+// IK2_ABLATE=<phase>: skip one phase's launches in one_token_launches(), so its cost shows up as the difference in
+// ms/token (the fallback and cross-check for the IK2_PROF_FAST events).  Read once, before the first token, so the
+// captured graph and every replay skip exactly the same launches.  Unset (the default) makes every guard below a
+// false branch: the launch sequence is then exactly as it was.  The generated tokens change - this is a timer.
+//   attn     prep_kv + the attention kernels            kv      prep_kv alone (the KV cache write)
+//   experts  the route kernel and the expert GEMMs      proj    the projection GEMMs
+//   wo       the output projection                      head    the head (norm, logits, argmax)
+//   router   the router GEMM                            norms   the embedding, input and MoE norms
+enum AblatePhase { kAbAttn = 0, kAbExperts, kAbProj, kAbWo, kAbHead, kAbRouter, kAbNorms, kAbKv, kAbCount };
+const char* g_ablate = std::getenv("IK2_ABLATE");
+int g_ablate_phase = -1;   // -1 until ablate_init() has read the name; kAbCount = a name that matches nothing
+void ablate_init() {
+    if (!g_ablate || g_ablate_phase >= 0) return;
+    static const char* const nm[kAbCount] = {"attn", "experts", "proj", "wo", "head", "router", "norms", "kv"};
+    g_ablate_phase = kAbCount;
+    for (int i = 0; i < kAbCount; ++i)
+        if (std::strcmp(g_ablate, nm[i]) == 0) { g_ablate_phase = i; break; }
+}
+inline bool ablate(int i) { return g_ablate_phase == i; }
+
 // one token's launches.  With kstep=false this is EXACTLY the original fast_token_launches sequence (the default
 // path is byte-identical).  With kstep=true, step 0 stages the embedding/position from pinned host, steps 1..K-1
 // gather the previous token's embedding on the device from from_device_token and advance W.pos there; none of them
@@ -3418,17 +3453,18 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
     int P_sl = std::min(128, std::max(1, (c.window + 63) / 64)), P_full = g_decode_pfull;
     if (const char* ps = getenv("IK2_DECODE_P")) { int v = std::atoi(ps); if (v >= 1 && v <= 128) P_sl = v; }
     if (g_prof_fast) pf_fast::setup();
+    ablate_init();   // (idempotent: reads IK2_ABLATE once, before the capture, so every replay skips the same launches)
     pf_fast::mark(0, g_s);
     if (kstep && step > 0) {
         // Device gather of the token emitted by step-1, into this Work's fresh intermediate buffer.  rms reads it
         // below; W.tmp is only the step-0 embedding staging and is reused by the visits anyway.
         float* emb_src = W.emb_dK + (size_t) (step - 1) * C;
         k::embed_gather_f32(M.embd_type, M.embd_d, M.embd_rows, M.embd_row_bytes, C, from_device_token, 1, emb_src, g_s);
-        k::rms(emb_src, M.embd_norm, 1, C, c.eps, W.h, g_s);
+        if (!ablate(kAbNorms)) k::rms(emb_src, M.embd_norm, 1, C, c.eps, W.h, g_s);
         // W.pos already holds base+step from the device-side pos_inc between steps; no H2D here.
     } else {
         CU(cudaMemcpyAsync(W.tmp, W.emb_h, Cb, cudaMemcpyHostToDevice, g_s));
-        k::rms(W.tmp, M.embd_norm, 1, C, c.eps, W.h, g_s);
+        if (!ablate(kAbNorms)) k::rms(W.tmp, M.embd_norm, 1, C, c.eps, W.h, g_s);
         CU(cudaMemcpyAsync(W.pos, W.pos_h, 4, cudaMemcpyHostToDevice, g_s));
     }
     pf_fast::mark(1, g_s);
@@ -3483,38 +3519,49 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
             k::ResStates st{};
             for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
             st.st[nb] = W.h;
+            const bool ab_norms = ablate(kAbNorms);   // (the norm's launch; on a msg visit it is fused with the res)
             if (msg) {
-                k::attn_res(st, nb + 1, Ly.res_score, Ly.n_res_q, 1, C, 1e-6f, W.lp_in, g_s);
-                k::LoopGate gt[3];
-                for (int j = 0; j < 3; ++j)
-                    gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * C, msg + (size_t) j * C, Ly.lp_down[j],
-                             Ly.lp_forget[j], Ly.lp_gain[j], x3[j]};
-                k::loop_gates(gt, 3, 1, C, c.rank, 1e-6f, W.lp_g, g_s);
-                k::rms_multi(k::RmsJobs{{x3[0], x3[1], x3[2]}, {nw[0], nw[1], nw[2]}, {x3[0], x3[1], x3[2]}}, 3, C, c.eps,
-                             g_s);
+                if (!ab_norms) {
+                    k::attn_res(st, nb + 1, Ly.res_score, Ly.n_res_q, 1, C, 1e-6f, W.lp_in, g_s);
+                    k::LoopGate gt[3];
+                    for (int j = 0; j < 3; ++j)
+                        gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * C, msg + (size_t) j * C, Ly.lp_down[j],
+                                 Ly.lp_forget[j], Ly.lp_gain[j], x3[j]};
+                    k::loop_gates(gt, 3, 1, C, c.rank, 1e-6f, W.lp_g, g_s);
+                    k::rms_multi(k::RmsJobs{{x3[0], x3[1], x3[2]}, {nw[0], nw[1], nw[2]}, {x3[0], x3[1], x3[2]}}, 3, C,
+                                 c.eps, g_s);
+                }
                 sep = true;
             } else if (l > 0) {
-                k::RmsOuts outs{};
-                uint16_t* y16[3] = {W.x16, W.xk16, W.xv16};
-                for (int j = 0; j < Ly.n_res_q; ++j) outs.w[j] = nw[j], outs.y16[j] = y16[j], outs.y32[j] = x3[j];
-                k::attn_res_rms_f16(st, nb + 1, Ly.res_score, Ly.n_res_q, 1, C, 1e-6f, c.eps, outs, g_s);
+                if (!ab_norms) {
+                    k::RmsOuts outs{};
+                    uint16_t* y16[3] = {W.x16, W.xk16, W.xv16};
+                    for (int j = 0; j < Ly.n_res_q; ++j) outs.w[j] = nw[j], outs.y16[j] = y16[j], outs.y32[j] = x3[j];
+                    k::attn_res_rms_f16(st, nb + 1, Ly.res_score, Ly.n_res_q, 1, C, 1e-6f, c.eps, outs, g_s);
+                }
             } else if (l == 0 && sep && g_rms_fuse) {
                 // (a full layer 0: q/k/v share W.h, three norms in one launch instead of three)
-                k::rms_multi(k::RmsJobs{{W.h, W.h, W.h}, {nw[0], nw[1], nw[2]}, {x3[0], x3[1], x3[2]}}, 3, C, c.eps, g_s);
+                if (!ab_norms)
+                    k::rms_multi(k::RmsJobs{{W.h, W.h, W.h}, {nw[0], nw[1], nw[2]}, {x3[0], x3[1], x3[2]}}, 3, C, c.eps,
+                                 g_s);
             } else if (rms_alt) {
                 // (a sliding layer: the fused product's prologue norms W.h; no separate input-norm launch here)
             } else {
-                for (int j = 0; j < (sep ? 3 : 1); ++j) k::rms(W.h, nw[j], 1, C, c.eps, x3[j], g_s);
+                if (!ab_norms)
+                    for (int j = 0; j < (sep ? 3 : 1); ++j) k::rms(W.h, nw[j], 1, C, c.eps, x3[j], g_s);
             }
         }
         // the projections, straight over the blocks
         pf_fast::mark(3, g_s);
         float *q_p, *k_p, *v_p, *r_p, *gate_p, *kd_p = nullptr, *vd_p = nullptr;
+        const bool ab_proj = ablate(kAbProj);   // (the pointer setup below stays: the attention reads these either way)
         // (k's and v's short convs ride their products' launches - mv1c - and the sinks the clips' launch below)
         if (Ly.sliding) {
             const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
             q_p = W.qkv, k_p = q_p + HD, v_p = k_p + KD, r_p = v_p + KD, gate_p = r_p + HR;
-            if (!sep) {
+            if (ab_proj) {
+                // (IK2_ABLATE=proj: the projection launches skipped)
+            } else if (!sep) {
                 if (rms_alt) {
                     // (a sliding layer: q/k/v/r/gate share the normed input W.h; the rms rides the product launch)
                     k::mv_q8p_rms_alt(m.q8, m.q8d, m.N, m.K, W.h, nw[0], c.eps, W.qkv,
@@ -3543,13 +3590,15 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
             }
         } else {
             const Mat& m = Ly.wqrg;     // q | r | gate
-            mv1(m, W.xq, W.qkv);
             q_p = W.qkv, r_p = q_p + HD, gate_p = r_p + HR;
             k_p = W.kk, v_p = W.vv, kd_p = W.dyn, vd_p = W.dyn + (size_t) c.KV * 4;
-            k::mv_f16(Ly.sc_k_dyn16, c.KV * 4, C, W.xk, kd_p, g_s);
-            k::mv_f16(Ly.sc_v_dyn16, c.KV * 4, C, W.xv, vd_p, g_s);
-            mv1c(Ly.wk, W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv});
-            mv1c(Ly.wv, W.xv, v_p, k::MvConv{0, KD, Ly.h_v, Ly.sc_v, vd_p, c.KV, nullptr, W.vconv});
+            if (!ab_proj) {
+                mv1(m, W.xq, W.qkv);
+                k::mv_f16(Ly.sc_k_dyn16, c.KV * 4, C, W.xk, kd_p, g_s);
+                k::mv_f16(Ly.sc_v_dyn16, c.KV * 4, C, W.xv, vd_p, g_s);
+                mv1c(Ly.wk, W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv});
+                mv1c(Ly.wv, W.xv, v_p, k::MvConv{0, KD, Ly.h_v, Ly.sc_v, vd_p, c.KV, nullptr, W.vconv});
+            }
         }
         // the clips, the token's K and V into the cache at its position, the attention
         pf_fast::mark(4, g_s);
@@ -3566,11 +3615,17 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
         const int ns = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
         uint16_t* q16 = mma ? W.x16 : nullptr;
         pf_fast::mark(5, g_s);
-        if (kv_is_int()) {
+        // IK2_ABLATE: attn skips every launch from here to the gate merge (the guard rides the branch chain's first
+        // condition); kv skips only the cache write, so the attention still runs, on a stale cache entry.
+        const bool ab_attn = ablate(kAbAttn), ab_kv = ablate(kAbKv);
+        if (ab_attn) {
+            // (IK2_ABLATE=attn: prep_kv and the attention launches skipped)
+        } else if (kv_is_int()) {
             const int bits = kv_int_bits();
-            k::prep_qkv_r_int_at(bits, q_p, Ly.q_clip, W.kconv, Ly.kci, Ly.ks, W.vconv, Ly.vci, Ly.vs, r_p,
-                                 Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos,
-                                 !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16, g_s, Ly.sink16, W.xq, C, W.sink);
+            if (!ab_kv)
+                k::prep_qkv_r_int_at(bits, q_p, Ly.q_clip, W.kconv, Ly.kci, Ly.ks, W.vconv, Ly.vci, Ly.vs, r_p,
+                                     Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos,
+                                     !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16, g_s, Ly.sink16, W.xq, C, W.sink);
             gx_hash_dev("qprep", q_p, HD, 1, l);
             gx_hash_dev("kprep", k_p, KD, 1, l);
             gx_hash_dev("vprep", v_p, KD, 1, l);
@@ -3597,9 +3652,10 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
                                       Ly.sliding ? Ly.kv_cap : 0, c.H, c.KV, W.pos, P, qk_scale, Ly.rel_proj,
                                       c.d_rel, extent, window, W.lg, W.o, g_s, g_gate_fuse ? gate_p : nullptr);
         } else if (g_kv_fp8) {
-            k::prep_qkv_r_fp8_at(q_p, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
-                                 c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap,
-                                 k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink);
+            if (!ab_kv)
+                k::prep_qkv_r_fp8_at(q_p, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, Ly.r_clip, c.H, c.KV, c.D,
+                                     c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor,
+                                     Ly.kv_cap, k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink);
             if (mma)
                 k::attn_decode_mma_fp8(q16, r_p, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, W.pos, 0, ns,
                                        qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg,
@@ -3613,9 +3669,10 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
                                       qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg,
                                       W.o, g_s, g_gate_fuse ? gate_p : nullptr);
         } else {
-            k::prep_qkv_r_f16_at(q_p, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
-                                 c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16,
-                                 g_s, Ly.sink16, W.xq, C, W.sink);
+            if (!ab_kv)
+                k::prep_qkv_r_f16_at(q_p, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, Ly.r_clip, c.H, c.KV, c.D,
+                                     c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor,
+                                     Ly.kv_cap, q16, g_s, Ly.sink16, W.xq, C, W.sink);
             if (mma)
                 k::attn_decode_mma_f16(q16, r_p, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, 0, ns, qk_scale,
                                        Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, W.x16, g_s);
@@ -3627,7 +3684,8 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
                                       qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s,
                                       g_gate_fuse ? gate_p : nullptr);
         }
-        if (!mma && !g_gate_fuse) k::gate_mul_f16(W.o, gate_p, (size_t) HD, W.x16, true, g_s);   // (the tensor cores' merge has it)
+        if (!ab_attn && !mma && !g_gate_fuse)
+            k::gate_mul_f16(W.o, gate_p, (size_t) HD, W.x16, true, g_s);   // (the tensor cores' merge has it)
         // the output projection with its short conv (and the stream added, but where a block starts: there the
         // stream joins the blocks and starts again)
         pf_fast::mark(6, g_s);
@@ -3642,7 +3700,8 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
             }
             std::fprintf(stderr, "GXH fastattnout vis=%d h=%016llx\\n", vis, x);
         }
-        mv1c(Ly.wo, W.o, W.tmp, k::MvConv{0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first ? nullptr : W.h, W.r});
+        if (!ablate(kAbWo))
+            mv1c(Ly.wo, W.o, W.tmp, k::MvConv{0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first ? nullptr : W.h, W.r});
         if (getenv("IK2_GXE_HASH") && !g_batch_graph_capturing && !g_fast_graph_capturing) {
             std::vector<float> hv(C);
             CU(cudaMemcpy(hv.data(), W.tmp, (size_t) C * 4, cudaMemcpyDeviceToHost));
@@ -3668,19 +3727,22 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
             k::ResStates st{};
             for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
             st.st[nb] = W.r;
+            const bool ab_norms = ablate(kAbNorms);   // (the MoE norm, fused with the residual add in the else branch)
             if (msg) {
-                k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, 1, C, 1e-6f, W.xq, g_s);
-                k::loop_gate(W.xq, msg + (size_t) 3 * C, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], 1, C, c.rank,
-                             1e-6f, W.lp_g, W.xq, g_s);
-                k::rms(W.xq, Ly.ffn_norm, 1, C, c.eps, W.xq, g_s);
-            } else {
+                if (!ab_norms) {
+                    k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, 1, C, 1e-6f, W.xq, g_s);
+                    k::loop_gate(W.xq, msg + (size_t) 3 * C, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], 1, C,
+                                 c.rank, 1e-6f, W.lp_g, W.xq, g_s);
+                    k::rms(W.xq, Ly.ffn_norm, 1, C, c.eps, W.xq, g_s);
+                }
+            } else if (!ab_norms) {
                 k::RmsOuts outs{};
                 outs.w[0] = Ly.ffn_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
                 k::attn_res_rms_f16(st, nb + 1, Ly.ffn_res_score, 1, 1, C, 1e-6f, c.eps, outs, g_s);
             }
         }
         pf_fast::mark(8, g_s);
-        k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
+        if (!ablate(kAbRouter)) k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + c.K);
         // (NVFP4 experts: the scalar GEMV is faster than the WMMA one on gfx1100 (single token wastes the
@@ -3694,13 +3756,18 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
         if (!g_ep_fast) {
             pf_fast::mark(9, g_s);
             const bool i4 = g_int4_experts && Ly.i4_loaded && l < g_int4_layers;
-            k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob,
-                           i4 ? nullptr : Ly.tab_sc[0], i4 ? nullptr : Ly.tab_sc[1],
-                           i4 ? nullptr : Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su,
-                           W.wt, g_s, W.xq, C, exp_tc ? (uint16_t*) W.gu32 : nullptr,
-                           i4 ? Ly.i4_tab_Wp[0] : nullptr, i4 ? Ly.i4_tab_Wh[0] : nullptr,
-                           i4 ? Ly.i4_tab_WS[0] : nullptr, W.i4_Wp_s, W.i4_Wh_s, W.i4_WS_s);
-            if (i4) {
+            // (IK2_ABLATE=experts: the route kernel and every expert launch skipped, so the combine reads a stale y32)
+            const bool ab_exp = ablate(kAbExperts);
+            if (!ab_exp)
+                k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob,
+                               i4 ? nullptr : Ly.tab_sc[0], i4 ? nullptr : Ly.tab_sc[1],
+                               i4 ? nullptr : Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su,
+                               W.wt, g_s, W.xq, C, exp_tc ? (uint16_t*) W.gu32 : nullptr,
+                               i4 ? Ly.i4_tab_Wp[0] : nullptr, i4 ? Ly.i4_tab_Wh[0] : nullptr,
+                               i4 ? Ly.i4_tab_WS[0] : nullptr, W.i4_Wp_s, W.i4_Wh_s, W.i4_WS_s);
+            if (ab_exp) {
+                // (no expert launches)
+            } else if (i4) {
                 // Rotated-int4 grouped decode: scale folded in WS, so sg=su=1 and wt = route weight only.
                 // Both gate_up and down slot pointers were gathered in route_token's epilogue (no extra launches).
                 const int S = c.K, F = c.F, Kp = W.i4_Kpad_f;
@@ -3823,6 +3890,8 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
     }
     pf_fast::mark(11, g_s);
     if (out_mode == OutMode::kNone) { pf_fast::mark(12, g_s); return; }
+    // (IK2_ABLATE=head: the head block below is the last thing this function does, so skipping it is an early return)
+    if (ablate(kAbHead)) { pf_fast::mark(12, g_s); return; }
     {   // the head
         k::ResStates st{};
         for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
@@ -3905,6 +3974,17 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
             if (ce == cudaSuccess) {
                 g_fast_graph_capturing = true; fast_token_launches(M, W, out_mode);
                 ce = cudaStreamEndCapture(stream, &G.graph); g_fast_graph_capturing = false;
+                if (g_prof_fast) {
+                    // The capture window's marks are the graph's event nodes, so their phases are fixed here for
+                    // every replay.  Keep them in the snapshot and clear the live table: the live one is refilled by
+                    // a direct launch (a failed capture's fallback below), and a replay fills neither.
+                    if (ce == cudaSuccess) {
+                        pf_fast::cap_nmark = pf_fast::nmark;
+                        if (pf_fast::nmark > 0)
+                            std::memcpy(pf_fast::cap_phase, pf_fast::ev_phase, sizeof(int) * (size_t) pf_fast::nmark);
+                    }
+                    pf_fast::nmark = 0;
+                }
                 if (ce == cudaSuccess) {
                     ce = cudaGraphInstantiate(&G.exec, G.graph, 0);
                     if (ce == cudaSuccess) {
