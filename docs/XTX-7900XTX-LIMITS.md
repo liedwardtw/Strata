@@ -271,3 +271,42 @@ Repeated at the fast configuration (`-Ctx 131072 -Chunk 16384`, 44,288-token pro
 Combined with the eight-knob sweep at chunk 7,168 and the three exclusions recorded above, every environment switch that reaches the prefill is now measured at both chunk sizes, and none beats the defaults. The remaining cost is the kernels themselves: the prompt projections run at ~13.5 TFLOPS (22% of the card's 61 TFLOPS fp16 peak) through the tuned `strata_pf_gemm_f16` WMMA kernel, which is already faster than hipBLAS (2,613 against 1,700 tok/s), and the experts at ~1.2 s a chunk through the per-expert loop whose launch count is structural (see above).
 
 **So the measured prefill ceiling of this kernel stack is 2,954 tok/s at a 16,384-token prompt (2,804-2,818 at 44,288 with a 131,072 context and a 16K chunk, 2,613 with the daily 640K context and a 7,168 chunk). Reaching 4,000 needs a new GEMM stack (a grouped expert GEMM and a projection GEMM above 25 TFLOPS) plus an INT4-KV attention path on the matrix cores; no switch reaches it.**
+
+## The decode attention is latency-bound, and f16 is slower than int4 (2026-11-29)
+
+Two features were removed on request: the DSpark drafter wiring in the launchers and
+`IK2_FULL_WINDOW`. The window is what made a 600,000-token prompt readable at all (2,483 tok/s) and
+what gave the long-context decode numbers 96.5 / 93.2 / 95.7 tok/s at 128K / 256K / 393K; without it
+those fall back to 64.1 / 45.2 / 35.4 and a 600K prompt cannot be read. That is the measured price of
+the removal, not a regression in the code.
+
+The next question was whether the INT4-KV decode attention should stop dequantizing and run on the
+matrix cores instead. The measurement says the dequantization is not what costs the time.
+
+| decode attention, 48,000-token prompt | attention | per token | speed |
+|---|---|---|---|
+| INT4 KV (shipped) | **5.540 ms** | 14.816 ms | 70.27 tok/s |
+| FP16 KV | **6.121 ms** | 15.421 ms | 67.80 tok/s |
+
+FP16 KV reads twice the bytes and is 10% *slower*, so the walk is bound by the per-key dependency
+chain, not by bytes or by the dequant. At a 64-token prompt the two are within 5% as well (INT4
+119.05 tok/s, FP16 125.79). Every existing kernel variant was also measured at a 64-token prompt and
+none is a lever: `IK2_FA_SPLIT=0` 112.41, `=1` 120.18, `IK2_ATTN_WIDELOAD=1` 120.30,
+`IK2_ATTN_GQA=0` 118.28, `IK2_ATTN_ONEPASS=1` 112.62, against 119.05 for the shipped configuration.
+
+The existing WMMA decode kernel cannot be reused as it stands: `IK2_KV=f16 IK2_ATTN_MMA=1` never
+produces a DONE — a 600 s timeout at a 131,072 context and the same at an 8,192 context with a
+generation of 8. `attn_decode_mma_kernel` has no barrier and its loops are bounded, so it is a bad
+memory access rather than a deadlock; it is the "trap stub / hang on HIP" entry the older notes
+mention, now reproduced on this build.
+
+**Where the time actually goes.** `attn_split_int_gqa_kernel` runs `dim3(Hkv, P, 1)` blocks of 128
+threads; each warp walks its keys with a stride of 4 and, per key, does one shared INT4 load, then
+three separate warp reductions (one per query head, plus the relative-bias term) and an online
+softmax update — roughly 30 dependent warp instructions with a shuffle latency chain in the middle.
+The split count is already large (16 for a sliding layer, 128 for a full layer, 375 keys a block at
+48K), so the grid is wide and the loop is a serialized chain. The way out is instruction-level
+parallelism inside the loop (four keys in flight with four independent accumulators, merged
+log-sum-exp style) or a tile-ized kernel that stages 32 keys into shared memory as float and gives
+each lane one key, which trades the three reductions for a 128-deep dot per lane. Both change the
+summation order, so both must be opt-in and measured against the fixed-prompt quality set.

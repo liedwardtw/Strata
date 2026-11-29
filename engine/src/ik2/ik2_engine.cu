@@ -521,12 +521,6 @@ int g_int4_layers = 20;      // IK2_INT4_LAYERS: number of low layers served by 
 bool g_i4_mid_fuse = false;  // IK2_I4_MID_FUSE=1: fused swiglu+prep_down+rot (SLOWER on gfx1100: 92.0 vs 93.8; kept for reference)
 int g_i4_rot_in = 0;         // IK2_I4_ROT_IN: phase D, 1 = gate_up rot-in-matvec, 2 = also down prep+rot-in (default off)
 bool g_int4_pf_off = false;   // IK2_INT4_PF=0: disable INT4 prefill experts (isolate decode vs prefill bug)
-// IK2_FULL_WINDOW=N (default 0 = off, byte-identical): the 8 full-attention layers read only the last N
-// keys when decoding (T<=8), so a 640K conversation stops paying O(ctx) KV traffic on them. The cold KV is
-// left in VRAM (it is still written during prefill, and the sliding layers keep their own 1024 window), it is
-// simply not read again. This is the "discard the cold KV" lever and it DOES change the output: measure it
-// with quality.py and a long-context needle before trusting it.
-int g_full_window = 0;
 bool g_verify_fast = false;   // IK2_VERIFY_FAST=1: device-only INT4 verify MoE (g_rec, T=2..8): the T=1 resident
                               // sequence at S=T*K slots, no route D2H / stream sync (graph-capturable). Default OFF.
 bool g_verify_graph = false;  // IK2_VERIFY_GRAPH=1: capture the T=8 verify forward once and replay it. Needs
@@ -2616,13 +2610,8 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     const int extent = Ly.sliding ? c.extent_swa : c.extent;
     // The kernels recompute their own k0 from `window` (attn_split_int_kernel: k0 = qpos0 - window + 1), so the
     // window argument is what actually bounds the walk; the host k0 below must agree with it.
-    const int window = Ly.sliding ? c.window
-                                 : ((g_full_window > 0) ? g_full_window : (1 << 30));
-    int k0 = Ly.sliding ? std::max(0, pos0 - c.window + 1) : 0;
-    // IK2_FULL_WINDOW: a full-attention layer reads only the last g_full_window keys. Decode (T<=8) and the
-    // prompt pass (T>8) both honour it, so a long prompt no longer walks the whole KV once per chunk - at a
-    // 600K context that walk was 4.9 GB a chunk and the prompt did not finish in ten minutes.
-    if (g_full_window > 0 && !Ly.sliding && pos0 + 1 > g_full_window) k0 = pos0 - g_full_window + 1;
+    const int window = Ly.sliding ? c.window : (1 << 30);
+    const int k0 = Ly.sliding ? std::max(0, pos0 - c.window + 1) : 0;
     const int nk = pos0 + T - k0;
     const float one = 1.0f, zero = 0.0f;
     const float qk_scale = 1.0f / std::sqrt((float) c.D);
@@ -2720,8 +2709,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                 CB(cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, extent, Tq * c.H, c.d_rel, &one_f, Ly.rel_proj,
                                 CUDA_R_32F, c.d_rel, r_p + (size_t) ts * HR, CUDA_R_32F, c.d_rel, &zero_f, W.relb,
                                 CUDA_R_32F, extent, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
-                const int k_lo = Ly.sliding ? std::max(0, pos0 + ts - c.window + 1)
-                                            : (g_full_window > 0 ? std::max(0, pos0 + ts - g_full_window + 1) : 0);
+                const int k_lo = Ly.sliding ? std::max(0, pos0 + ts - c.window + 1) : 0;
                 const int ns = k::attn_flash_splits(Tq, c.H, pos0 + ts + Tq - k_lo, g_n_sm);
                 if (kv_is_int())
 #if defined(STRATA_USE_HIP) && defined(STRATA_WMMA_GFX11)
@@ -3566,9 +3554,9 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
         // the clips, the token's K and V into the cache at its position, the attention
         pf_fast::mark(4, g_s);
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
-        // IK2_FULL_WINDOW: the kernels bound their own key walk from `window` (k0 = qpos - window + 1), so this is
-        // the one argument that decides whether a full-attention layer re-reads the whole context or just its tail.
-        const int window = Ly.sliding ? c.window : (g_full_window > 0 ? g_full_window : (1 << 30));
+        // The kernels bound their own key walk from `window` (k0 = qpos - window + 1): a sliding layer reads its
+        // 1024-key window, a full-attention layer reads the whole context.
+        const int window = Ly.sliding ? c.window : (1 << 30);
         const int P = Ly.sliding ? P_sl : P_full;
         // the attention on the tensor cores, from an FP16 copy of q (IK2_ATTN_MMA=0: the scalar kernels - a layer
         // without a window, its keys the whole context, is bound by their arithmetic).  int8/int4 KV use the
@@ -5776,7 +5764,6 @@ int run(int argc, char** argv) {
     g_moe_group_exp = getenv("IK2_MOE_GROUP_EXPERT") && std::atoi(getenv("IK2_MOE_GROUP_EXPERT")) != 0;
     if (getenv("IK2_INT4_DENSE")) g_int4_dense = std::atoi(getenv("IK2_INT4_DENSE"));
     if (const char* pf = getenv("IK2_DECODE_PFULL")) { int v = std::atoi(pf); if (v >= 1 && v <= 512) g_decode_pfull = v; }
-    if (const char* fw = getenv("IK2_FULL_WINDOW")) { int v = std::atoi(fw); if (v >= 0) g_full_window = v; }
     g_attn_wideload = getenv("IK2_ATTN_WIDELOAD") && std::atoi(getenv("IK2_ATTN_WIDELOAD")) != 0;
     g_attn_dpp = getenv("IK2_ATTN_DPP") && std::atoi(getenv("IK2_ATTN_DPP")) != 0;
     g_attn_gqa = getenv("IK2_ATTN_GQA") && std::atoi(getenv("IK2_ATTN_GQA")) != 0;
